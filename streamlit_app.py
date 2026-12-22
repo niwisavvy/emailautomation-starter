@@ -1,5 +1,6 @@
 import io
 import re
+import hashlib
 import time
 from collections import defaultdict
 from email.header import Header
@@ -132,23 +133,57 @@ st.download_button(
     key="download_sample_csv"
 )
 
-df = None
-if uploaded_file:
-    try:
-        df = pd.read_csv(uploaded_file)
-    except Exception:
-        uploaded_file.seek(0)
+# Keep the uploaded recipient list in session state so Streamlit reruns do not
+# restore rows that the user has deleted in the editor.
+df = pd.DataFrame()
+if uploaded_file is not None:
+    uploaded_bytes = uploaded_file.getvalue()
+    upload_id = hashlib.sha256(uploaded_bytes).hexdigest()
+
+    if st.session_state.get("recipient_upload_id") != upload_id:
         try:
-            df = pd.read_csv(uploaded_file, encoding="latin1")
+            try:
+                loaded_df = pd.read_csv(io.BytesIO(uploaded_bytes))
+            except Exception:
+                loaded_df = pd.read_csv(io.BytesIO(uploaded_bytes), encoding="latin1")
+
+            loaded_df = loaded_df.applymap(clean_value)
+            loaded_df.columns = [clean_value(c) for c in loaded_df.columns]
+            st.session_state.recipient_df = loaded_df
+            st.session_state.recipient_upload_id = upload_id
         except Exception as e:
             st.error(f"Couldn't read CSV: {e}")
-            df = None
-    if df is not None:
-        # Clean entire DataFrame
-        df = df.applymap(clean_value)
-        df.columns = [clean_value(c) for c in df.columns]
-        st.success("CSV cleaned and uploaded successfully")
-        st.dataframe(df)
+
+if "recipient_df" in st.session_state:
+    st.subheader("Edit recipient list")
+    st.caption(
+        "Delete recipients who have already received an email by selecting the row "
+        "in the table and using the delete option. You can also edit cells or add rows."
+    )
+
+    # dynamic rows enables row deletion and editing in Streamlit's data editor.
+    editor_key = f"recipient_editor_{st.session_state.get('recipient_upload_id', 'current')}"
+    df = st.data_editor(
+        st.session_state.recipient_df,
+        num_rows="dynamic",
+        use_container_width=True,
+        key=editor_key,
+    )
+    # The returned dataframe is the current edited version and is used for sending.
+    st.session_state.recipient_df = df.copy()
+
+    csv_buffer = io.StringIO()
+    df.to_csv(csv_buffer, index=False)
+    st.download_button(
+        "Download updated recipient list",
+        data=csv_buffer.getvalue(),
+        file_name="updated_recipients.csv",
+        mime="text/csv",
+        key="download_updated_recipients",
+    )
+    st.caption(f"Recipients currently in list: {len(df)}")
+else:
+    st.info("Upload a CSV file to view and edit the recipient list.")
 
 # Initialize session state variables for controlling UI
 if "sending" not in st.session_state:
