@@ -1,4 +1,4 @@
-streamlit==1.45.0
-pandas>=3.1.0
+streamlit==1.40.0
+pandas>=2.6.0
 streamlit-quill
 cryptography
