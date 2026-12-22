@@ -27,7 +27,6 @@ DB_PATH = Path(os.getenv("TEAM_NIWRUTTI_DB", str(APP_DIR / "team_niwrutti.sqlite
 SMTP_SERVER = "smtp.gmail.com"
 SMTP_PORT = 587
 USE_TLS = True
-BATCH_SIZE = 5
 WAIT_BETWEEN_EMAILS = 22
 COOLDOWN_AFTER = 5
 COOLDOWN_SECONDS = 120
@@ -435,15 +434,14 @@ if resume_clicked:
     else:
         with db() as conn:
             todo = conn.execute(
-                "SELECT id, data_json FROM recipients WHERE status='pending' ORDER BY position, id LIMIT ?",
-                (BATCH_SIZE,)
+                "SELECT id, data_json FROM recipients WHERE status='pending' ORDER BY position, id"
             ).fetchall()
         if not todo:
             st.success("No pending recipients. Sending is complete.")
         else:
             progress = st.progress(0)
             status_box = st.empty()
-            successful_this_batch = 0
+            successful_this_run = 0
             for number, item in enumerate(todo, start=1):
                 # Alternate templates using the durable all-time send counter.
                 template_number = 1 if get_send_state() % 2 == 0 else 2
@@ -456,30 +454,32 @@ if resume_clicked:
                     # Checkpoint immediately after SMTP confirms the send.
                     set_recipient_status(item["id"], "sent")
                     increment_sent()
-                    successful_this_batch += 1
-                    status_box.success(f"Sent {number}/{len(todo)} in this batch: {sent_to}")
+                    successful_this_run += 1
+                    status_box.success(f"Sent {number}/{len(todo)}: {sent_to}")
                 except Exception as exc:
                     set_recipient_status(item["id"], "failed", str(exc))
                     status_box.error(f"Failed: {recipient or row_data.get('email', '(no email)')} — {exc}")
                 progress.progress(number / len(todo))
                 if number < len(todo):
+                    # Keep the configured inter-email delay, then take a longer
+                    # cooling break after each five successful sends.
                     for remaining in range(WAIT_BETWEEN_EMAILS, 0, -1):
                         status_box.info(f"Waiting {remaining} seconds before next email…")
                         time.sleep(1)
-                if successful_this_batch and successful_this_batch % COOLDOWN_AFTER == 0 and number < len(todo):
-                    for remaining in range(COOLDOWN_SECONDS, 0, -1):
-                        status_box.info(f"Cooling period: {remaining} seconds remaining…")
-                        time.sleep(1)
+                    if successful_this_run and successful_this_run % COOLDOWN_AFTER == 0:
+                        for remaining in range(COOLDOWN_SECONDS, 0, -1):
+                            status_box.info(f"Cooling period: {remaining} seconds remaining…")
+                            time.sleep(1)
             st.success(
-                f"Batch finished. {successful_this_batch} sent in this batch. "
-                "Progress has been saved after every recipient. Click Send / Resume for the next batch."
+                f"Sending run finished. {successful_this_run} emails sent successfully. "
+                "Progress has been saved after every recipient."
             )
             st.rerun()
 
 st.info(
-    "Resume behaviour: each recipient is checkpointed in SQLite after a successful SMTP send. "
-    "If the browser session expires or the app restarts, reopen the app and click Send / Resume; "
-    "it continues with recipients still marked pending. Each click processes up to five recipients."
+    "Automatic sending: clicking Send / Resume processes all pending recipients in one continuous run. "
+    "Each recipient is checkpointed in SQLite after a successful SMTP send. If the app or session is "
+    "interrupted, reopen the app and click Send / Resume; it continues with recipients still marked pending."
 )
 
 with st.expander("Important deployment and security notes"):
