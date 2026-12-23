@@ -2,3 +2,4 @@ streamlit==1.45.1
 pandas>=2.2.2,<3.0
 streamlit-quill
 cryptography
+psycopg[binary]>=3.2,<4.0
