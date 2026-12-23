@@ -24,22 +24,6 @@ st.set_page_config(page_title="Team Niwrutti", layout="wide")
 
 # Persistent PostgreSQL database hosted by Supabase.
 DATABASE_URL = st.secrets.get("DATABASE_URL") or os.getenv("DATABASE_URL")
-st.subheader("Supabase Connection Test")
-
-if st.button("Test Database Connection"):
-    try:
-        with psycopg.connect(
-            DATABASE_URL,
-            connect_timeout=10
-        ) as conn:
-            conn.execute("SELECT 1")
-
-        st.success("Database connection successful!")
-
-    except Exception as e:
-        st.error(f"Connection failed: {type(e).__name__}: {e}")
-
-st.stop()
 if not DATABASE_URL:
     st.error("DATABASE_URL is missing. Add it under Streamlit app Settings → Secrets.")
     st.stop()
