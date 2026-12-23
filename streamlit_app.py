@@ -4,7 +4,6 @@ import re
 import json
 import time
 import html
-import sqlite3
 import hashlib
 from pathlib import Path
 from collections import defaultdict
@@ -12,6 +11,8 @@ from email.header import Header
 from email.utils import formataddr, parseaddr
 
 import streamlit as st
+import psycopg
+from psycopg.rows import dict_row
 import pandas as pd
 from cryptography.fernet import Fernet, InvalidToken
 import smtplib
@@ -20,10 +21,11 @@ from email.mime.multipart import MIMEMultipart
 
 st.set_page_config(page_title="Team Niwrutti", layout="wide")
 
-# Persistent local database. For hosted deployment, put this on a persistent volume
-# or replace SQLite with a managed database (see notes below).
-APP_DIR = Path(__file__).resolve().parent
-DB_PATH = Path(os.getenv("TEAM_NIWRUTTI_DB", str(APP_DIR / "team_niwrutti.sqlite3")))
+# Persistent PostgreSQL database hosted by Supabase.
+DATABASE_URL = st.secrets.get("DATABASE_URL") or os.getenv("DATABASE_URL")
+if not DATABASE_URL:
+    st.error("DATABASE_URL is missing. Add it under Streamlit app Settings → Secrets.")
+    st.stop()
 SMTP_SERVER = "smtp.gmail.com"
 SMTP_PORT = 587
 USE_TLS = True
@@ -42,63 +44,23 @@ def get_fernet():
         key = None
     key = key or os.getenv("APP_ENCRYPTION_KEY")
 
-    # Local-development fallback. Do not commit this key file to source control.
-    # On Streamlit Community Cloud, set APP_ENCRYPTION_KEY in Secrets instead.
+    # On Streamlit Community Cloud, the stable key must be configured in Secrets.
     if not key:
-        key_path = APP_DIR / ".team_niwrutti_encryption.key"
-        if key_path.exists():
-            key = key_path.read_text(encoding="utf-8").strip()
-        else:
-            key = Fernet.generate_key().decode("ascii")
-            key_path.write_text(key, encoding="utf-8")
-            try:
-                os.chmod(key_path, 0o600)
-            except OSError:
-                pass
+        raise RuntimeError("APP_ENCRYPTION_KEY is missing. Add it under Streamlit app Settings → Secrets.")
     return Fernet(key.encode("ascii") if isinstance(key, str) else key)
 
 
 # ---------------- Database ----------------
 def db():
-    conn = sqlite3.connect(DB_PATH, timeout=30)
-    conn.row_factory = sqlite3.Row
-    return conn
+    """Open a PostgreSQL connection. The context manager commits on success."""
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=15)
 
 
 def init_db():
+    # Tables are created once in Supabase SQL Editor. This only ensures singleton rows exist.
     with db() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS app_settings (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                from_email TEXT DEFAULT '',
-                app_password_enc TEXT DEFAULT '',
-                from_name TEXT DEFAULT '',
-                cc_email TEXT DEFAULT '',
-                subject_1 TEXT DEFAULT '',
-                subject_2 TEXT DEFAULT '',
-                body_1 TEXT DEFAULT '',
-                body_2 TEXT DEFAULT ''
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS recipients (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                position INTEGER NOT NULL,
-                data_json TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pending',
-                error TEXT DEFAULT '',
-                sent_at TEXT DEFAULT ''
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS send_state (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                total_sent INTEGER NOT NULL DEFAULT 0,
-                last_run TEXT DEFAULT ''
-            )
-        """)
-        conn.execute("INSERT OR IGNORE INTO app_settings (id) VALUES (1)")
-        conn.execute("INSERT OR IGNORE INTO send_state (id) VALUES (1)")
+        conn.execute("INSERT INTO app_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING")
+        conn.execute("INSERT INTO send_state (id) VALUES (1) ON CONFLICT (id) DO NOTHING")
 
 
 def load_settings():
@@ -119,8 +81,8 @@ def save_settings(values):
     encrypted = get_fernet().encrypt(values["app_password"].encode()).decode() if values["app_password"] else ""
     with db() as conn:
         conn.execute("""
-            UPDATE app_settings SET from_email=?, app_password_enc=?, from_name=?,
-            cc_email=?, subject_1=?, subject_2=?, body_1=?, body_2=? WHERE id=1
+            UPDATE app_settings SET from_email=%s, app_password_enc=%s, from_name=%s,
+            cc_email=%s, subject_1=%s, subject_2=%s, body_1=%s, body_2=%s WHERE id=1
         """, (
             values["from_email"], encrypted, values["from_name"], values["cc_email"],
             values["subject_1"], values["subject_2"], values["body_1"], values["body_2"]
@@ -132,7 +94,8 @@ def load_recipients():
         rows = conn.execute("SELECT * FROM recipients ORDER BY position, id").fetchall()
     items = []
     for row in rows:
-        item = json.loads(row["data_json"])
+        stored_json = row["data_json"]
+        item = stored_json if isinstance(stored_json, dict) else json.loads(stored_json)
         item["__recipient_id"] = row["id"]
         item["__status"] = row["status"]
         item["__error"] = row["error"]
@@ -159,17 +122,17 @@ def save_recipient_editor(edited):
                 rid = int(rid)
                 keep_ids.append(rid)
                 conn.execute(
-                    "UPDATE recipients SET position=?, data_json=? WHERE id=?",
+                    "UPDATE recipients SET position=%s, data_json=%s::jsonb WHERE id=%s",
                     (pos, json.dumps(raw, ensure_ascii=False, default=str), rid)
                 )
             else:
                 cur = conn.execute(
-                    "INSERT INTO recipients(position, data_json, status, error) VALUES (?, ?, 'pending', '')",
+                    "INSERT INTO recipients(position, data_json, status, error) VALUES (%s, %s::jsonb, 'pending', '') RETURNING id",
                     (pos, json.dumps(raw, ensure_ascii=False, default=str))
                 )
-                keep_ids.append(cur.lastrowid)
+                keep_ids.append(cur.fetchone()["id"])
         if keep_ids:
-            placeholders = ",".join("?" for _ in keep_ids)
+            placeholders = ",".join("%s" for _ in keep_ids)
             conn.execute(f"DELETE FROM recipients WHERE id NOT IN ({placeholders})", keep_ids)
         else:
             conn.execute("DELETE FROM recipients")
@@ -178,7 +141,7 @@ def save_recipient_editor(edited):
 def set_recipient_status(rid, status, error=""):
     with db() as conn:
         conn.execute(
-            "UPDATE recipients SET status=?, error=?, sent_at=CASE WHEN ?='sent' THEN datetime('now') ELSE sent_at END WHERE id=?",
+            "UPDATE recipients SET status=%s, error=%s, sent_at=CASE WHEN %s='sent' THEN NOW() ELSE sent_at END WHERE id=%s",
             (status, error, status, int(rid))
         )
 
@@ -191,7 +154,7 @@ def get_send_state():
 
 def increment_sent():
     with db() as conn:
-        conn.execute("UPDATE send_state SET total_sent=total_sent+1, last_run=datetime('now') WHERE id=1")
+        conn.execute("UPDATE send_state SET total_sent=total_sent+1, last_run=NOW() WHERE id=1")
 
 
 def reset_failed():
@@ -323,7 +286,7 @@ if "pending_import_df" in st.session_state:
             conn.execute("DELETE FROM recipients")
             for pos, row in imported.reset_index(drop=True).iterrows():
                 conn.execute(
-                    "INSERT INTO recipients(position, data_json, status) VALUES (?, ?, 'pending')",
+                    "INSERT INTO recipients(position, data_json, status) VALUES (%s, %s::jsonb, 'pending')",
                     (pos, json.dumps(row.to_dict(), ensure_ascii=False, default=str))
                 )
         st.session_state["last_uploaded_digest"] = st.session_state.pop("pending_import_digest")
@@ -421,7 +384,7 @@ if retry_clicked:
 
 if reset_clicked:
     with db() as conn:
-        conn.execute("UPDATE recipients SET status='pending', error='', sent_at=''")
+        conn.execute("UPDATE recipients SET status='pending', error='', sent_at=NULL")
         conn.execute("UPDATE send_state SET total_sent=0 WHERE id=1")
     st.warning("All recipients are now pending. Be careful: this can send duplicates.")
     st.rerun()
@@ -435,7 +398,7 @@ if resume_clicked:
     else:
         with db() as conn:
             todo = conn.execute(
-                "SELECT id, data_json FROM recipients WHERE status='pending' ORDER BY position, id LIMIT ?",
+                "SELECT id, data_json FROM recipients WHERE status='pending' ORDER BY position, id LIMIT %s",
                 (BATCH_SIZE,)
             ).fetchall()
         if not todo:
@@ -447,7 +410,8 @@ if resume_clicked:
             for number, item in enumerate(todo, start=1):
                 # Alternate templates using the durable all-time send counter.
                 template_number = 1 if get_send_state() % 2 == 0 else 2
-                row_data = json.loads(item["data_json"])
+                stored_json = item["data_json"]
+                row_data = stored_json if isinstance(stored_json, dict) else json.loads(stored_json)
                 recipient = clean_email_address(row_data.get("email", ""))
                 try:
                     if not recipient:
@@ -477,16 +441,16 @@ if resume_clicked:
             st.rerun()
 
 st.info(
-    "Resume behaviour: each recipient is checkpointed in SQLite after a successful SMTP send. "
+    "Resume behaviour: each recipient is checkpointed in Supabase PostgreSQL after a successful SMTP send. "
     "If the browser session expires or the app restarts, reopen the app and click Send / Resume; "
     "it continues with recipients still marked pending. Each click processes up to five recipients."
 )
 
 with st.expander("Important deployment and security notes"):
     st.markdown("""
-- **Persistent storage is required.** The SQLite file `team_niwrutti.sqlite3` must live on storage that survives app restarts and is shared by the app instance. Some hosted Streamlit environments use ephemeral storage; in that case use a persistent disk or managed database (PostgreSQL, for example).
-- **Encryption key:** locally, the app creates `.team_niwrutti_encryption.key`. Keep it private and back it up securely. For hosted deployment, set `APP_ENCRYPTION_KEY` in Streamlit Secrets (or the environment) to a stable Fernet key. Generate one with `from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())`. If the key is lost or changed, the saved app password cannot be decrypted.
-- Add `team_niwrutti.sqlite3`, `-wal`, `-shm`, and `.team_niwrutti_encryption.key` to `.gitignore`. Never commit credentials, database files, or encryption keys.
+- **Database:** recipient data, settings and delivery status are stored in Supabase PostgreSQL. Keep `DATABASE_URL` private in Streamlit Secrets.
+- **Encryption key:** keep the stable `APP_ENCRYPTION_KEY` in Streamlit Secrets. If it is lost or changed, the saved app password cannot be decrypted.
+- Never commit credentials, database connection strings, or encryption keys to GitHub.
 - SMTP cannot guarantee exactly-once delivery if the process crashes in the tiny interval after Gmail accepts a message but before the database checkpoint is written. In that rare case, a recipient may be attempted again after resume.
 - The app password is stored encrypted at rest, but anyone with access to both the database and encryption key can decrypt it. Restrict access to both.
 """)
