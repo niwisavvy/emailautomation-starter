@@ -24,21 +24,20 @@ st.set_page_config(page_title="Team Niwrutti", layout="wide")
 
 # Persistent PostgreSQL database hosted by Supabase.
 DATABASE_URL = st.secrets.get("DATABASE_URL") or os.getenv("DATABASE_URL")
-from urllib.parse import urlsplit
+st.subheader("Supabase Connection Test")
 
-parsed = urlsplit(DATABASE_URL)
+if st.button("Test Database Connection"):
+    try:
+        with psycopg.connect(
+            DATABASE_URL,
+            connect_timeout=10
+        ) as conn:
+            conn.execute("SELECT 1")
 
-st.subheader("Temporary Database Connection Check")
-st.write({
-    "Host": parsed.hostname,
-    "Port": parsed.port,
-    "Username": parsed.username,
-    "Database": parsed.path.lstrip("/"),
-    "Password present": bool(parsed.password),
-    "Password is placeholder": parsed.password in (
-        None, "", "[YOUR-PASSWORD]", "YOUR-PASSWORD"
-    )
-})
+        st.success("Database connection successful!")
+
+    except Exception as e:
+        st.error(f"Connection failed: {type(e).__name__}: {e}")
 
 st.stop()
 if not DATABASE_URL:
