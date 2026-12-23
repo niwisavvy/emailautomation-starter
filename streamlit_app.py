@@ -4,6 +4,7 @@ import re
 import json
 import time
 import html
+import threading
 import hashlib
 from pathlib import Path
 from collections import defaultdict
@@ -29,7 +30,6 @@ if not DATABASE_URL:
 SMTP_SERVER = "smtp.gmail.com"
 SMTP_PORT = 587
 USE_TLS = True
-BATCH_SIZE = 5
 WAIT_BETWEEN_EMAILS = 22
 COOLDOWN_AFTER = 5
 COOLDOWN_SECONDS = 120
@@ -251,6 +251,130 @@ def send_one(rowd, settings, template_number):
     return recip_addr
 
 
+# ---------------- Continuous background email worker ----------------
+class EmailWorker:
+    """
+    One background worker per Streamlit app process.
+    Recipient status is checkpointed in Supabase after every successful send.
+    If the app process restarts, unfinished recipients remain pending and can be resumed.
+    """
+    def __init__(self):
+        self._thread = None
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._status_lock = threading.Lock()
+        self._status = "Idle"
+        self._last_error = ""
+
+    def is_running(self):
+        return self._thread is not None and self._thread.is_alive()
+
+    def status(self):
+        with self._status_lock:
+            return self._status, self._last_error
+
+    def _set_status(self, status, error=""):
+        with self._status_lock:
+            self._status = status
+            self._last_error = error
+
+    def start(self, settings):
+        with self._lock:
+            if self.is_running():
+                return False
+            self._stop_event.clear()
+            self._set_status("Starting")
+            self._thread = threading.Thread(
+                target=self._run,
+                args=(dict(settings),),
+                daemon=True,
+                name="team-niwrutti-email-worker",
+            )
+            self._thread.start()
+            return True
+
+    def stop(self):
+        # The current SMTP operation is allowed to finish. The worker then stops
+        # before starting another recipient (or during the inter-email wait).
+        self._stop_event.set()
+        if self.is_running():
+            self._set_status("Stopping after current email")
+
+    def _wait_or_stop(self, seconds):
+        return self._stop_event.wait(seconds)
+
+    def _run(self, settings):
+        successful_since_cooldown = 0
+        attempted = 0
+        try:
+            self._set_status("Running")
+            while not self._stop_event.is_set():
+                with db() as conn:
+                    item = conn.execute(
+                        """
+                        SELECT id, data_json
+                        FROM recipients
+                        WHERE status='pending'
+                        ORDER BY position, id
+                        LIMIT 1
+                        """
+                    ).fetchone()
+
+                if item is None:
+                    self._set_status("Completed")
+                    return
+
+                attempted += 1
+                stored_json = item["data_json"]
+                row_data = stored_json if isinstance(stored_json, dict) else json.loads(stored_json)
+                recipient = clean_email_address(row_data.get("email", ""))
+
+                try:
+                    if not recipient:
+                        raise ValueError("Missing or invalid email address")
+
+                    # Preserve the existing alternating-template behaviour.
+                    template_number = 1 if get_send_state() % 2 == 0 else 2
+                    sent_to = send_one(row_data, settings, template_number)
+
+                    # Checkpoint immediately after SMTP confirms the send.
+                    set_recipient_status(item["id"], "sent")
+                    increment_sent()
+                    successful_since_cooldown += 1
+                    self._set_status(f"Running — last sent: {sent_to}")
+                except Exception as exc:
+                    set_recipient_status(item["id"], "failed", str(exc))
+                    self._set_status(
+                        f"Running — last attempt failed: {recipient or row_data.get('email', '(no email)')}",
+                        str(exc),
+                    )
+
+                if self._stop_event.is_set():
+                    break
+
+                # Retain the existing cadence: 22 seconds between ordinary
+                # attempts, and a 120-second cooldown after every 5 successes.
+                if successful_since_cooldown >= COOLDOWN_AFTER:
+                    if self._wait_or_stop(COOLDOWN_SECONDS):
+                        break
+                    successful_since_cooldown = 0
+                else:
+                    if self._wait_or_stop(WAIT_BETWEEN_EMAILS):
+                        break
+
+            self._set_status("Stopped — pending recipients can be resumed")
+        except Exception as exc:
+            self._set_status("Worker stopped because of an unexpected error", str(exc))
+
+
+@st.cache_resource
+def get_email_worker():
+    # cache_resource keeps the worker alive across ordinary Streamlit reruns
+    # within the same app process.
+    return EmailWorker()
+
+
+
 # ---------------- App ----------------
 init_db()
 st.title("Team Niwrutti — Persistent Email Sender")
@@ -352,99 +476,110 @@ if save_clicked:
 
 st.divider()
 st.subheader("Sending progress")
-with db() as conn:
-    counts = {
-        row["status"]: row["n"]
-        for row in conn.execute("SELECT status, COUNT(*) AS n FROM recipients GROUP BY status")
-    }
-total_rows = sum(counts.values())
-sent_total = get_send_state()
-pending_count = counts.get("pending", 0)
-sent_in_list = counts.get("sent", 0)
-failed_count = counts.get("failed", 0)
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Recipients", total_rows)
-c2.metric("Sent in current list", sent_in_list)
-c3.metric("Pending", pending_count)
-c4.metric("Failed", failed_count)
-st.caption(f"Successful sends recorded across runs: {sent_total}")
 
-b1, b2, b3 = st.columns(3)
-with b1:
-    resume_clicked = st.button("Send / Resume", type="primary", disabled=(pending_count == 0))
-with b2:
-    retry_clicked = st.button("Move failed emails back to pending", disabled=(failed_count == 0))
-with b3:
-    reset_clicked = st.button("Reset sent statuses", help="Use only if you intentionally want to send to already-sent recipients again.")
+email_worker = get_email_worker()
 
-if retry_clicked:
-    reset_failed()
-    st.success("Failed recipients moved to pending.")
-    st.rerun()
 
-if reset_clicked:
+@st.fragment(run_every=2)
+def render_sending_dashboard():
     with db() as conn:
-        conn.execute("UPDATE recipients SET status='pending', error='', sent_at=NULL")
-        conn.execute("UPDATE send_state SET total_sent=0 WHERE id=1")
-    st.warning("All recipients are now pending. Be careful: this can send duplicates.")
-    st.rerun()
-
-if resume_clicked:
-    settings = load_settings()
-    if not settings["from_email"] or not settings["app_password"]:
-        st.error("Save your sender email and app password in Email configuration first.")
-    elif not settings["subject_1"] or not settings["subject_2"] or not settings["body_1"] or not settings["body_2"]:
-        st.error("Please save both subject lines and both email body templates before sending.")
-    else:
-        with db() as conn:
-            todo = conn.execute(
-                "SELECT id, data_json FROM recipients WHERE status='pending' ORDER BY position, id LIMIT %s",
-                (BATCH_SIZE,)
-            ).fetchall()
-        if not todo:
-            st.success("No pending recipients. Sending is complete.")
-        else:
-            progress = st.progress(0)
-            status_box = st.empty()
-            successful_this_batch = 0
-            for number, item in enumerate(todo, start=1):
-                # Alternate templates using the durable all-time send counter.
-                template_number = 1 if get_send_state() % 2 == 0 else 2
-                stored_json = item["data_json"]
-                row_data = stored_json if isinstance(stored_json, dict) else json.loads(stored_json)
-                recipient = clean_email_address(row_data.get("email", ""))
-                try:
-                    if not recipient:
-                        raise ValueError("Missing or invalid email address")
-                    sent_to = send_one(row_data, settings, template_number)
-                    # Checkpoint immediately after SMTP confirms the send.
-                    set_recipient_status(item["id"], "sent")
-                    increment_sent()
-                    successful_this_batch += 1
-                    status_box.success(f"Sent {number}/{len(todo)} in this batch: {sent_to}")
-                except Exception as exc:
-                    set_recipient_status(item["id"], "failed", str(exc))
-                    status_box.error(f"Failed: {recipient or row_data.get('email', '(no email)')} — {exc}")
-                progress.progress(number / len(todo))
-                if number < len(todo):
-                    for remaining in range(WAIT_BETWEEN_EMAILS, 0, -1):
-                        status_box.info(f"Waiting {remaining} seconds before next email…")
-                        time.sleep(1)
-                if successful_this_batch and successful_this_batch % COOLDOWN_AFTER == 0 and number < len(todo):
-                    for remaining in range(COOLDOWN_SECONDS, 0, -1):
-                        status_box.info(f"Cooling period: {remaining} seconds remaining…")
-                        time.sleep(1)
-            st.success(
-                f"Batch finished. {successful_this_batch} sent in this batch. "
-                "Progress has been saved after every recipient. Click Send / Resume for the next batch."
+        counts = {
+            row["status"]: row["n"]
+            for row in conn.execute(
+                "SELECT status, COUNT(*) AS n FROM recipients GROUP BY status"
             )
-            st.rerun()
+        }
+
+    total_rows = sum(counts.values())
+    sent_total = get_send_state()
+    pending_count = counts.get("pending", 0)
+    sent_in_list = counts.get("sent", 0)
+    failed_count = counts.get("failed", 0)
+    running = email_worker.is_running()
+    worker_status, worker_error = email_worker.status()
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Recipients", total_rows)
+    c2.metric("Sent in current list", sent_in_list)
+    c3.metric("Pending", pending_count)
+    c4.metric("Failed", failed_count)
+
+    if total_rows:
+        st.progress(min(sent_in_list / total_rows, 1.0))
+    st.caption(f"Successful sends recorded across runs: {sent_total}")
+
+    if running:
+        st.info(f"Email worker: {worker_status}")
+    else:
+        st.caption(f"Email worker: {worker_status}")
+
+    if worker_error:
+        st.error(f"Last worker error: {worker_error}")
+
+    b1, b2, b3 = st.columns(3)
+    with b1:
+        start_clicked = st.button(
+            "Start / Resume all pending",
+            type="primary",
+            disabled=(pending_count == 0 or running),
+            key="continuous_start",
+            use_container_width=True,
+        )
+    with b2:
+        stop_clicked = st.button(
+            "Stop after current email",
+            disabled=(not running),
+            key="continuous_stop",
+            use_container_width=True,
+        )
+    with b3:
+        retry_clicked = st.button(
+            "Move failed emails back to pending",
+            disabled=(failed_count == 0 or running),
+            key="continuous_retry",
+            use_container_width=True,
+        )
+
+    if start_clicked:
+        current_settings = load_settings()
+        if not current_settings["from_email"] or not current_settings["app_password"]:
+            st.error("Save your sender email and app password in Email configuration first.")
+        elif (
+            not current_settings["subject_1"]
+            or not current_settings["subject_2"]
+            or not current_settings["body_1"]
+            or not current_settings["body_2"]
+        ):
+            st.error("Please save both subject lines and both email body templates before sending.")
+        elif email_worker.start(current_settings):
+            st.success("Continuous sending started. The worker will process all pending recipients.")
+        else:
+            st.warning("The email worker is already running.")
+
+    if stop_clicked:
+        email_worker.stop()
+        st.warning("Stop requested. The current email will finish before the worker stops.")
+
+    if retry_clicked:
+        reset_failed()
+        st.success("Failed recipients moved to pending. Click Start / Resume all pending when ready.")
+
+    st.caption(
+        f"Timing: {WAIT_BETWEEN_EMAILS} seconds between ordinary attempts; "
+        f"{COOLDOWN_SECONDS} seconds after every {COOLDOWN_AFTER} successful emails."
+    )
+
+
+render_sending_dashboard()
 
 st.info(
-    "Resume behaviour: each recipient is checkpointed in Supabase PostgreSQL after a successful SMTP send. "
-    "If the browser session expires or the app restarts, reopen the app and click Send / Resume; "
-    "it continues with recipients still marked pending. Each click processes up to five recipients."
+    "Continuous sending: one click starts all pending recipients in a background worker. "
+    "The worker checkpoints each successful email in Supabase. Ordinary page refreshes do not "
+    "stop it while the Streamlit app process remains alive. If the app process restarts or sleeps, "
+    "the worker stops; reopen the app and click Start / Resume all pending to continue. "
+    "Use Stop after current email for a safe stop."
 )
+
 
 with st.expander("Important deployment and security notes"):
     st.markdown("""
